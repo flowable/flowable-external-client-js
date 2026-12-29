@@ -4,6 +4,15 @@ import axios, {Axios, AxiosBasicCredentials} from "axios";
 import {ExternalWorkerAcquireJobResponse} from "./external-worker-acquire-job-response";
 import {EngineRestVariable} from "./engine-rest-variable";
 
+/**
+ * How long a request may take before it is given up on.
+ *
+ * axios applies no timeout of its own, so without one an unresponsive engine
+ * holds a subscription for ever: the poll never settles, nothing is retried,
+ * and nothing is logged.
+ */
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
 export class FlowableExternalWorkerRestClient {
 
     private static JOB_API = '/external-job-api';
@@ -12,10 +21,11 @@ export class FlowableExternalWorkerRestClient {
     private flowableHost: string;
     private workerId: string;
 
-    constructor({flowableHost, workerId, auth, customizeAxios}: FlowableExternalWorkerRestClientProps) {
+    constructor({flowableHost, workerId, auth, customizeAxios, timeoutMs}: FlowableExternalWorkerRestClientProps) {
         this.flowableHost = flowableHost;
         this.workerId = workerId;
-        this.axios = axios.create();
+        // Set before customizeAxios, so a caller can still override it.
+        this.axios = axios.create({timeout: timeoutMs ?? DEFAULT_TIMEOUT_MS});
         if (auth) {
             if ((auth as AxiosBasicCredentials).username) {
                 this.axios.defaults.auth = (auth as AxiosBasicCredentials);
@@ -108,6 +118,8 @@ export type FlowableExternalWorkerRestClientProps = {
     workerId: string;
     auth?: AxiosBasicCredentials | AuthBearerTokenCredentials;
     customizeAxios?: (axios: Axios) => void;
+    /** Request timeout in milliseconds. Defaults to DEFAULT_TIMEOUT_MS. */
+    timeoutMs?: number;
 }
 
 export type AcquireJobParams = {
