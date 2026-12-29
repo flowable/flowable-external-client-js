@@ -80,6 +80,63 @@ const subscription = externalWorkerClient.subscribe({
 });
 ```
 
+## Concurrency
+
+By default a subscription runs a single consumer, processing one job at a time.
+Pass `concurrency` to run more:
+
+```javascript
+const subscription = client.subscribe({
+    topic: 'myTopic',
+    callbackHandler: myCallback,
+    concurrency: 4
+});
+```
+
+Each consumer polls and locks its own jobs, so no coordination between them is
+needed: the engine's acquire-and-lock is what keeps two consumers from getting
+the same job. That is also how you scale across several worker processes.
+
+Jobs within one acquired batch are processed one after another by the consumer
+that acquired them, so raise `concurrency` rather than `numberOfTasks` to work on
+more at once.
+
+**Consumers are interleaved async chains on one event loop, not threads.** That
+gives real overlap for a callback that waits on something — a REST call, a
+database, a child process — but a callback that computes in JavaScript blocks the
+loop and will not overlap with anything. Use worker threads or separate
+processes for that.
+
+### Polling
+
+`waitPeriodSeconds` applies **only** when an acquire returned no jobs. While jobs
+keep coming back, consumers poll again straight away, so a backlog is worked
+through at full speed.
+
+A job's lock starts when its batch is acquired, not when the consumer reaches it,
+so keep `numberOfTasks` × your slowest callback comfortably below `lockDuration`.
+
+## Stopping
+
+```javascript
+await subscription.unsubscribe();        // finish the batch in hand, then stop
+await subscription.unsubscribe(30_000);  // ...but no longer than 30 seconds
+subscription.isRunning();                // whether any consumer is still going
+```
+
+`unsubscribe` resolves to whether every consumer stopped. A `false` means one is
+still going and may still be posting a result, so shutting the process down then
+would cut it off. The promise can be ignored, in which case this behaves as it
+always did.
+
+Rather than abandoning a batch they already hold, consumers keep working through
+it while the timeout lasts; without one they finish the batch. Whatever is left
+stays locked until `lockDuration` expires, after which the engine hands those
+jobs to another worker.
+
+Consumers stop between jobs, never part-way through one, so a result is always
+reported for a job that was started.
+
 ## Error Reporting
 
 A subscription keeps running when it cannot acquire jobs or when the engine will

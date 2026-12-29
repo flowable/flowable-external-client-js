@@ -24,16 +24,22 @@ export class ExternalWorkerClient {
     }
 
     public subscribe(params: ExternalWorkerSubscriptionParams): ExternalWorkerSubscription {
-        const timeoutInformation = new TimeoutInformation((params.waitPeriodSeconds || 30) * 1000);
-        // don't use timeout for immediate consumption of first messages
-        timeoutInformation.timeout = setTimeout(() => this.consume(params, timeoutInformation), 0);
-        return new ExternalWorkerSubscription(timeoutInformation);
+        const concurrency = Math.max(1, params.concurrency || 1);
+        const state = new SubscriptionState((params.waitPeriodSeconds ?? 30) * 1000);
+
+        for (let i = 0; i < concurrency; i++) {
+            // Each consumer acquires and locks its own jobs, so the engine's
+            // acquire-and-lock is the only coordination needed between them.
+            state.consumers.push(this.runConsumer(params, state));
+        }
+
+        return new ExternalWorkerSubscription(state);
     }
 
-    private async consume(params: ExternalWorkerSubscriptionParams, timeoutInformation: TimeoutInformation): Promise<void> {
-        timeoutInformation.timeout = null;
-        let jobs: ExternalWorkerAcquireJobResponse[] = [];
-        do {
+    /** Polls for jobs and hands them to the callback until asked to stop. */
+    private async runConsumer(params: ExternalWorkerSubscriptionParams, state: SubscriptionState): Promise<void> {
+        while (!state.unsubscribed) {
+            let jobs: ExternalWorkerAcquireJobResponse[];
             try {
                 jobs = await this._restClient.acquireJob({
                     topic: params.topic,
@@ -43,28 +49,35 @@ export class ExternalWorkerClient {
                     scopeType: params.scopeType
                 });
             } catch (e) {
-                // Nothing may escape this function. It runs from a timer, so
-                // nobody is waiting on the promise it returns: an error here
-                // becomes an unhandled rejection, which stops the subscription
-                // and by default takes the whole process down with it. Wait and
-                // try again instead, as a worker should when its engine is
-                // briefly unreachable or refusing it.
+                // Nothing may escape this loop. Nobody awaits it while it runs,
+                // so an error here becomes an unhandled rejection, which stops
+                // the subscription and by default ends the process. Wait and try
+                // again, as a worker should when its engine is briefly
+                // unreachable or refusing it.
                 this.reportError(params, e, undefined);
                 jobs = [];
             }
 
+            if (jobs.length === 0) {
+                // Only wait when there was nothing to do. While jobs keep coming
+                // back, poll again straight away so a backlog is worked through
+                // at full speed.
+                await state.sleep();
+                continue;
+            }
+
             for (const job of jobs) {
-                if (timeoutInformation.unsubscribed) {
+                // Stop between jobs rather than mid-job, but keep working
+                // through a batch already in hand while unsubscribe is still
+                // prepared to wait. Anything not reached stays locked until its
+                // lock expires, after which the engine hands it to another
+                // worker.
+                if (state.unsubscribed && !state.mayKeepDraining()) {
                     return;
                 }
                 await this.invokeJob(params, job);
             }
-
-            if (timeoutInformation.unsubscribed) {
-                return;
-            }
-        } while (jobs.length > 0);
-        timeoutInformation.timeout = setTimeout(() => this.consume(params, timeoutInformation), timeoutInformation.waitMs);
+        }
     }
 
     /** Hands one job to the callback and reports the result to the engine. */
@@ -84,7 +97,7 @@ export class ExternalWorkerClient {
             } catch (failure) {
                 // The engine would not take the failure either, commonly because
                 // it would not take the result for the same reason. Letting this
-                // escape would stop the subscription, so report it and move on.
+                // escape would stop the consumer, so report it and move on.
                 this.reportError(params, failure, job);
             }
         }
@@ -99,7 +112,7 @@ export class ExternalWorkerClient {
         try {
             params.onError(error, job);
         } catch (e) {
-            // A failing error handler must not take the subscription with it.
+            // A failing error handler must not take the consumer with it.
             console.error('The onError handler threw', e);
         }
     }
@@ -122,24 +135,92 @@ export class ExternalWorkerClient {
     }
 }
 
-class TimeoutInformation {
+/** Shared between a subscription and its consumers. */
+class SubscriptionState {
     public unsubscribed: boolean = false;
-    public timeout: NodeJS.Timeout = null;
+    /** The consumers' long-lived promises, one per concurrency. */
+    public consumers: Promise<void>[] = [];
+    /**
+     * Until when a stopping consumer may keep working through a batch it already
+     * holds. null means stop at the next job.
+     */
+    public drainUntil: number | null = null;
+
+    private sleepers = new Set<() => void>();
 
     constructor(public waitMs: number) {
+    }
+
+    /** Waits for the polling interval, or returns at once once unsubscribed. */
+    public sleep(): Promise<void> {
+        if (this.unsubscribed) {
+            return Promise.resolve();
+        }
+        return new Promise<void>(resolve => {
+            const wake = () => {
+                clearTimeout(timer);
+                this.sleepers.delete(wake);
+                resolve();
+            };
+            const timer = setTimeout(wake, this.waitMs);
+            this.sleepers.add(wake);
+        });
+    }
+
+    /** Wakes every waiting consumer, so stopping is not held up by the interval. */
+    public wakeAll(): void {
+        for (const wake of Array.from(this.sleepers)) {
+            wake();
+        }
+    }
+
+    public mayKeepDraining(): boolean {
+        return this.drainUntil !== null && Date.now() < this.drainUntil;
     }
 }
 
 export class ExternalWorkerSubscription {
 
-    constructor(private timeoutInformation: TimeoutInformation) {
+    constructor(private state: SubscriptionState) {
     }
 
-    public unsubscribe() {
-        this.timeoutInformation.unsubscribed = true;
-        if (this.timeoutInformation.timeout) {
-            clearTimeout(this.timeoutInformation.timeout);
+    /**
+     * Asks the consumers to stop and resolves once they have.
+     *
+     * Rather than abandoning a batch they already hold, they keep working
+     * through it while `timeoutMs` lasts; without one they finish the batch.
+     * Whatever is left stays locked until its lock expires, after which the
+     * engine hands those jobs to another worker.
+     *
+     * Resolves to whether every consumer stopped. A `false` means one is still
+     * going and may still be posting a result, so shutting down at that point
+     * would cut it off. The returned promise can be ignored, in which case this
+     * behaves as it always did.
+     */
+    public unsubscribe(timeoutMs?: number): Promise<boolean> {
+        if (!this.state.unsubscribed) {
+            this.state.drainUntil = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
         }
+        this.state.unsubscribed = true;
+        this.state.wakeAll();
+
+        const finished = Promise.allSettled(this.state.consumers).then(() => true);
+        if (timeoutMs === undefined) {
+            return finished;
+        }
+        return Promise.race([
+            finished,
+            new Promise<boolean>(resolve => setTimeout(() => resolve(this.isRunningSync()), timeoutMs).unref?.()),
+        ]);
+    }
+
+    /** Whether any consumer is still going. */
+    public isRunning(): boolean {
+        return this.isRunningSync();
+    }
+
+    private isRunningSync(): boolean {
+        return !this.state.unsubscribed || this.state.mayKeepDraining();
     }
 }
 
@@ -276,12 +357,29 @@ export type ExternalWorkerClientParams = {
 
 export type ExternalWorkerSubscriptionParams = {
     topic: string;
-    callbackHandler: (acquiredJob: ExternalWorkerAcquireJobResponse, workResultBuilder: WorkerResultBuilder) => WorkResult | Promise<WorkResult> | void,
+    /**
+     * Called once per acquired job. Return a result to decide the job's fate, or
+     * nothing to complete it with no variables - including from an async
+     * callback, which is the usual shape when the work waits on something.
+     */
+    callbackHandler: (acquiredJob: ExternalWorkerAcquireJobResponse, workResultBuilder: WorkerResultBuilder) => WorkResult | void | Promise<WorkResult | void>,
     lockDuration?: string;
     numberOfRetries?: number;
     numberOfTasks?: number;
     scopeType?: string;
     waitPeriodSeconds?: number;
+    /**
+     * How many consumers to run, one by default. Each polls and locks its own
+     * jobs, so no coordination between them is needed. Jobs within one acquired
+     * batch are processed one after another by the consumer that acquired them,
+     * so raise this rather than `numberOfTasks` to work on more at once.
+     *
+     * Consumers are interleaved async chains on one event loop, not threads.
+     * That gives real overlap for callbacks that wait on something — a REST
+     * call, a database — but a callback that computes in JavaScript blocks the
+     * loop and will not overlap with anything.
+     */
+    concurrency?: number;
     /**
      * Called when jobs cannot be acquired, or when the engine will not accept a
      * job's result. `job` is undefined when the failure was not tied to one job.
