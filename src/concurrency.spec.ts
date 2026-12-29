@@ -268,3 +268,40 @@ describe('a consumer cannot be lost', () => {
         }
     });
 });
+
+describe('what is sent to the engine on failure', () => {
+
+    afterEach(() => nock.cleanAll());
+
+    it('never carries the request configuration, which holds the credentials', async () => {
+        let failBody: any;
+        nock(flowableHost)
+            .post('/external-job-api/acquire/jobs').reply(200, [job('JOB-1')])
+            .post('/external-job-api/acquire/jobs/JOB-1/complete').reply(409, {message: 'conflict'})
+            .post('/external-job-api/acquire/jobs/JOB-1/fail', body => { failBody = body; return true; }).reply(204)
+            .post('/external-job-api/acquire/jobs').times(200).reply(200, []);
+
+        const client = new ExternalWorkerClient({
+            flowableHost, workerId: 'test-worker',
+            auth: {username: 'admin', password: 'sup3rs3cr3t'},
+        });
+        const subscription = client.subscribe({
+            topic: 'myTopic', waitPeriodSeconds: 0.02, callbackHandler: () => {}, onError: () => {},
+        });
+
+        try {
+            const deadline = Date.now() + 3000;
+            while (failBody === undefined && Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            expect(failBody).toBeDefined();
+            const sent = JSON.stringify(failBody);
+            expect(sent).not.toContain('sup3rs3cr3t');
+            expect(sent).not.toContain('password');
+            // Still says something useful.
+            expect(failBody.errorMessage).toMatch(/409/);
+        } finally {
+            await subscription.unsubscribe(2000);
+        }
+    });
+});

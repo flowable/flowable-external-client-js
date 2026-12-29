@@ -10,6 +10,32 @@ import {
 import {ExternalWorkerAcquireJobResponse} from "./external-worker-acquire-job-response";
 import { EngineRestVariableType } from "./engine-rest-variable";
 
+/**
+ * A short description of a failure, safe to send to the engine.
+ *
+ * It ends up on the job as its exception message, where anyone who can see the
+ * job can read it, so it must not carry the request configuration: an axios
+ * error holds the whole config, including basic auth credentials. Serialising
+ * the error wholesale put the worker's password on the job.
+ */
+export function describeError(error: unknown): string {
+    if (typeof error === 'string') {
+        return error;
+    }
+    if (!error || typeof error !== 'object') {
+        return String(error);
+    }
+    const candidate = error as { isAxiosError?: boolean, message?: string, response?: { status?: number, data?: unknown } };
+    const message = candidate.message ?? String(error);
+    if (!candidate.isAxiosError) {
+        return message;
+    }
+    const status = candidate.response?.status;
+    const body = candidate.response?.data;
+    const detail = body === undefined ? '' : `: ${JSON.stringify(body)}`.slice(0, 512);
+    return status === undefined ? message : `${message} (HTTP ${status})${detail}`;
+}
+
 export class ExternalWorkerClient {
 
     private _restClient: FlowableExternalWorkerRestClient;
@@ -133,7 +159,7 @@ export class ExternalWorkerClient {
         } catch (e) {
             this.reportError(params, e, job);
             try {
-                await this._restClient.failJob({jobId, errorMessage: typeof e === 'string' ? e : this.stringify(e)});
+                await this._restClient.failJob({jobId, errorMessage: describeError(e)});
             } catch (failure) {
                 // The engine would not take the failure either, commonly because
                 // it would not take the result for the same reason. Letting this
@@ -155,23 +181,6 @@ export class ExternalWorkerClient {
             // A failing error handler must not take the consumer with it.
             console.error('The onError handler threw', e);
         }
-    }
-
-    private stringify(obj) {
-        let cache = [];
-        let str = JSON.stringify(obj, function (key, value) {
-            if (typeof value === "object" && value !== null) {
-                if (cache.indexOf(value) !== -1) {
-                    // Circular reference found, discard key
-                    return;
-                }
-                // Store value in our collection
-                cache.push(value);
-            }
-            return value;
-        });
-        cache = null; // reset the cache
-        return str;
     }
 
 }
