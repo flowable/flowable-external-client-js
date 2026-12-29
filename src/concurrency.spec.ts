@@ -137,3 +137,134 @@ describe('concurrency', () => {
         expect(took).toBeLessThan(2000);
     });
 });
+
+describe('the subscription reports what actually happened', () => {
+
+    afterEach(() => nock.cleanAll());
+
+    it('isRunning follows the consumers, not a deadline', async () => {
+        nock(flowableHost).post('/external-job-api/acquire/jobs').times(200).reply(200, []);
+
+        const client = new ExternalWorkerClient({flowableHost, workerId: 'test-worker'});
+        const subscription = client.subscribe({
+            topic: 'myTopic', waitPeriodSeconds: 0.02, callbackHandler: () => {},
+        });
+
+        expect(subscription.isRunning()).toBe(true);
+        // No timeout means an endless drain budget; a deadline cannot answer this.
+        await subscription.unsubscribe();
+        expect(subscription.isRunning()).toBe(false);
+    });
+
+    it('reports failure when a callback outlasts the timeout', async () => {
+        engineServing([job('JOB-1')]);
+
+        const client = new ExternalWorkerClient({flowableHost, workerId: 'test-worker'});
+        const subscription = client.subscribe({
+            topic: 'myTopic', waitPeriodSeconds: 30,
+            callbackHandler: async () => {
+                await new Promise(resolve => setTimeout(resolve, 1500));
+            },
+        });
+
+        await new Promise(resolve => setTimeout(resolve, 50));
+        // The job in hand runs to the end whatever the budget says, so this
+        // must report that not everything stopped rather than claiming success.
+        const stopped = await subscription.unsubscribe(100);
+        expect(stopped).toBe(false);
+        expect(subscription.isRunning()).toBe(true);
+
+        await subscription.unsubscribe();
+        expect(subscription.isRunning()).toBe(false);
+    });
+
+    it('rejects a concurrency that is not a positive whole number', () => {
+        const client = new ExternalWorkerClient({flowableHost, workerId: 'test-worker'});
+        for (const concurrency of [0, -1, 2.5, Infinity, NaN]) {
+            expect(() => client.subscribe({
+                topic: 'myTopic', callbackHandler: () => {}, concurrency,
+            })).toThrow(/positive whole number/);
+        }
+    });
+
+    it('treats a response that is not a list of jobs as a failed acquire', async () => {
+        // Left alone this skips the wait and goes straight back to acquiring,
+        // hammering the engine thousands of times a second.
+        nock(flowableHost).post('/external-job-api/acquire/jobs').times(200).reply(200, {message: 'not a list'});
+
+        const errors: unknown[] = [];
+        const client = new ExternalWorkerClient({flowableHost, workerId: 'test-worker'});
+        const subscription = client.subscribe({
+            topic: 'myTopic', waitPeriodSeconds: 0.05, callbackHandler: () => {},
+            onError: error => errors.push(error),
+        });
+
+        try {
+            await new Promise(resolve => setTimeout(resolve, 300));
+            expect(errors.length).toBeGreaterThan(0);
+            expect((errors[0] as Error).message).toMatch(/Expected a list of jobs/);
+            // It waits between attempts rather than spinning.
+            expect(errors.length).toBeLessThan(20);
+        } finally {
+            await subscription.unsubscribe(2000);
+        }
+    });
+});
+
+describe('a consumer cannot be lost', () => {
+
+    afterEach(() => nock.cleanAll());
+
+    it('survives a job entry that is not a job', async () => {
+        // Promise.allSettled absorbs a rejected consumer, so without this the
+        // subscription would quietly run with one fewer and say nothing.
+        nock(flowableHost)
+            .post('/external-job-api/acquire/jobs').reply(200, [null])
+            .post('/external-job-api/acquire/jobs').times(200).reply(200, []);
+
+        const errors: unknown[] = [];
+        const client = new ExternalWorkerClient({flowableHost, workerId: 'test-worker'});
+        const subscription = client.subscribe({
+            topic: 'myTopic', waitPeriodSeconds: 0.02, callbackHandler: () => {},
+            onError: error => errors.push(error),
+        });
+
+        try {
+            await new Promise(resolve => setTimeout(resolve, 200));
+            expect(errors.length).toBeGreaterThan(0);
+            expect((errors[0] as Error).message).toMatch(/no id/);
+            expect(subscription.isRunning()).toBe(true);
+        } finally {
+            await subscription.unsubscribe(2000);
+        }
+    });
+
+    it('keeps every consumer when one meets a bad job', async () => {
+        nock(flowableHost)
+            .post('/external-job-api/acquire/jobs').reply(200, [null])
+            .post('/external-job-api/acquire/jobs').times(200).reply(200, [job('JOB-1')])
+            .post(/\/complete$/).times(400).reply(204);
+
+        let inFlight = 0;
+        let maxInFlight = 0;
+        const client = new ExternalWorkerClient({flowableHost, workerId: 'test-worker'});
+        const subscription = client.subscribe({
+            topic: 'myTopic', waitPeriodSeconds: 0.02, concurrency: 3,
+            callbackHandler: async () => {
+                inFlight++;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+                await new Promise(resolve => setTimeout(resolve, 40));
+                inFlight--;
+            },
+            onError: () => {},
+        });
+
+        try {
+            await new Promise(resolve => setTimeout(resolve, 400));
+            // All three still working: a bad entry cost no consumer.
+            expect(maxInFlight).toBe(3);
+        } finally {
+            await subscription.unsubscribe(2000);
+        }
+    });
+});

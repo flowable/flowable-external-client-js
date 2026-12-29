@@ -24,7 +24,12 @@ export class ExternalWorkerClient {
     }
 
     public subscribe(params: ExternalWorkerSubscriptionParams): ExternalWorkerSubscription {
-        const concurrency = Math.max(1, params.concurrency || 1);
+        const concurrency = params.concurrency ?? 1;
+        // Infinity would never finish starting consumers, and a fraction would
+        // start one more than asked for, so neither is quietly rounded away.
+        if (!Number.isInteger(concurrency) || concurrency < 1) {
+            throw new Error(`concurrency must be a positive whole number, got ${params.concurrency}`);
+        }
         const state = new SubscriptionState((params.waitPeriodSeconds ?? 30) * 1000);
 
         for (let i = 0; i < concurrency; i++) {
@@ -32,6 +37,9 @@ export class ExternalWorkerClient {
             // acquire-and-lock is the only coordination needed between them.
             state.consumers.push(this.runConsumer(params, state));
         }
+        state.allSettled = Promise.allSettled(state.consumers).then(() => {
+            state.settled = true;
+        });
 
         return new ExternalWorkerSubscription(state);
     }
@@ -39,6 +47,24 @@ export class ExternalWorkerClient {
     /** Polls for jobs and hands them to the callback until asked to stop. */
     private async runConsumer(params: ExternalWorkerSubscriptionParams, state: SubscriptionState): Promise<void> {
         while (!state.unsubscribed) {
+            try {
+                if (await this.pollOnce(params, state)) {
+                    return;
+                }
+            } catch (e) {
+                // Last line of defence. A consumer that ends here is gone for
+                // good: Promise.allSettled absorbs the rejection, so the
+                // subscription would quietly run with one fewer consumer and
+                // nothing would say so.
+                this.reportError(params, e);
+                await state.sleep();
+            }
+        }
+    }
+
+    /** One acquire-and-process cycle. Returns true when the consumer should stop. */
+    private async pollOnce(params: ExternalWorkerSubscriptionParams, state: SubscriptionState): Promise<boolean> {
+        {
             let jobs: ExternalWorkerAcquireJobResponse[];
             try {
                 jobs = await this._restClient.acquireJob({
@@ -48,6 +74,13 @@ export class ExternalWorkerClient {
                     lockDuration: params.lockDuration || 'PT1M',
                     scopeType: params.scopeType
                 });
+                if (!Array.isArray(jobs)) {
+                    // A 200 whose body is not a list of jobs. Left alone this
+                    // skips the wait below - the length check does not match -
+                    // and goes straight back to acquiring, hammering the engine
+                    // thousands of times a second rather than failing.
+                    throw new Error(`Expected a list of jobs, got ${typeof jobs}`);
+                }
             } catch (e) {
                 // Nothing may escape this loop. Nobody awaits it while it runs,
                 // so an error here becomes an unhandled rejection, which stops
@@ -63,7 +96,7 @@ export class ExternalWorkerClient {
                 // back, poll again straight away so a backlog is worked through
                 // at full speed.
                 await state.sleep();
-                continue;
+                return false;
             }
 
             for (const job of jobs) {
@@ -73,10 +106,17 @@ export class ExternalWorkerClient {
                 // lock expires, after which the engine hands it to another
                 // worker.
                 if (state.unsubscribed && !state.mayKeepDraining()) {
-                    return;
+                    return true;
+                }
+                if (!job || typeof job.id !== 'string') {
+                    // There is nothing to complete or fail, and reading an id
+                    // off it would end this consumer.
+                    this.reportError(params, new Error(`Acquired job has no id: ${JSON.stringify(job)}`));
+                    continue;
                 }
                 await this.invokeJob(params, job);
             }
+            return false;
         }
     }
 
@@ -133,6 +173,7 @@ export class ExternalWorkerClient {
         cache = null; // reset the cache
         return str;
     }
+
 }
 
 /** Shared between a subscription and its consumers. */
@@ -141,10 +182,20 @@ class SubscriptionState {
     /** The consumers' long-lived promises, one per concurrency. */
     public consumers: Promise<void>[] = [];
     /**
+     * Whether every consumer has returned. Taken from the promises settling, not
+     * from the drain deadline: a consumer that has started a job runs it to the
+     * end whatever the deadline says, and with no deadline there is nothing for
+     * a clock to compare against.
+     */
+    public settled: boolean = false;
+    /**
      * Until when a stopping consumer may keep working through a batch it already
      * holds. null means stop at the next job.
      */
     public drainUntil: number | null = null;
+
+    /** Resolves once every consumer has returned. */
+    public allSettled: Promise<void> = Promise.resolve();
 
     private sleepers = new Set<() => void>();
 
@@ -204,23 +255,24 @@ export class ExternalWorkerSubscription {
         this.state.unsubscribed = true;
         this.state.wakeAll();
 
-        const finished = Promise.allSettled(this.state.consumers).then(() => true);
+        const finished = this.state.allSettled.then(() => true);
         if (timeoutMs === undefined) {
             return finished;
         }
         return Promise.race([
             finished,
-            new Promise<boolean>(resolve => setTimeout(() => resolve(this.isRunningSync()), timeoutMs).unref?.()),
+            // On expiry, report what actually happened rather than what the
+            // clock says should have.
+            new Promise<boolean>(resolve => {
+                const timer = setTimeout(() => resolve(this.state.settled), timeoutMs);
+                timer.unref?.();
+            }),
         ]);
     }
 
     /** Whether any consumer is still going. */
     public isRunning(): boolean {
-        return this.isRunningSync();
-    }
-
-    private isRunningSync(): boolean {
-        return !this.state.unsubscribed || this.state.mayKeepDraining();
+        return !this.state.settled;
     }
 }
 
