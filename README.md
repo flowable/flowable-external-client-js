@@ -79,3 +79,36 @@ const subscription = externalWorkerClient.subscribe({
     }
 });
 ```
+
+## Error Reporting
+
+A subscription keeps running when it cannot acquire jobs or when the engine will
+not accept a job's result. Pass `onError` to find out when that happens:
+
+```javascript
+const subscription = client.subscribe({
+    topic: 'myTopic',
+    callbackHandler: myCallback,
+    onError: (error, job) => {
+        console.error(job ? `problem with job ${job.id}` : 'could not acquire jobs', error);
+    }
+});
+```
+
+`job` is undefined when the failure was not tied to one job, such as a failed
+acquire. Without a handler these are logged. Either way the subscription waits
+and tries again rather than stopping — previously an error from acquiring jobs
+escaped as an unhandled rejection, which stopped the subscription and, by
+default, ended the Node process.
+
+## Request Timeout
+
+Requests time out after 30 seconds. axios applies no timeout of its own, so
+without one an unresponsive engine holds a subscription for ever: the poll never
+settles, nothing is retried and nothing is logged.
+
+```javascript
+const client = new ExternalWorkerClient({flowableHost, timeoutMs: 60000});
+```
+
+`customizeAxios` runs afterwards, so it can still override this.
